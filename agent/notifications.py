@@ -16,29 +16,36 @@ async def send_approval_message(issue_summary: str, severity: str, proposed_acti
                 {"name": "Proposed Action", "value": proposed_action, "inline": False}
             ]
         }],
-        "components": [{
-            "type": 1,  
-            "components": [
-                {
-                    "type": 2, 
-                    "custom_id": f"approve_{thread_id}",
-                    "label": "Approve",
-                    "style": 3 # Green
-                },
-                {
-                    "type": 2, 
-                    "custom_id": f"reject_{thread_id}",
-                    "label": "Reject",
-                    "style": 4 # Red
-                },
-                {
-                    "type": 2,
-                    "label": "Open Issue",
-                    "style": 5, # Link button
-                    "url": issue_url
-                }
-            ]
-        }]
+        "components": [
+            {
+                "type": 1,  
+                "components": [
+                    {
+                        "type": 2, 
+                        "custom_id": f"approve_{thread_id}",
+                        "label": "Approve",
+                        "style": 3 # Green
+                    },
+                    {
+                        "type": 2, 
+                        "custom_id": f"reject_{thread_id}",
+                        "label": "Reject",
+                        "style": 4 # Red
+                    }
+                ]
+            },
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "label": "Open Issue",
+                        "style": 5, # Link button
+                        "url": issue_url
+                    }
+                ]
+            }
+        ]
     }
 
     async with httpx.AsyncClient() as client:
