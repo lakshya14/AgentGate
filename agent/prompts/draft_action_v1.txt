@@ -5,3 +5,9 @@ ISSUE SUMMARY: {issue_summary}
 SEVERITY: {severity}
 SUGGESTED LABELS: {suggested_labels}
 RELATED ISSUES: {related_issues}
+
+You MUST set proposed_action to exactly one of the following values:
+- "close": Use this when the issue is clearly a duplicate, spam, not a real bug, or otherwise should be closed immediately.
+- "wait_for_human": Use this for everything else — bugs that need investigation, feature requests, unclear reports, or anything requiring human judgment.
+
+Do not invent other action values. If in doubt, use "wait_for_human".

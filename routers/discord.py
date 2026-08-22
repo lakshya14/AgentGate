@@ -1,24 +1,43 @@
 import json
-from fastapi import APIRouter, Request, HTTPException, status, Depends, BackgroundTasks
+from fastapi import APIRouter, Request, HTTPException, status, BackgroundTasks
 from nacl.signing import VerifyKey
 from nacl.exceptions import BadSignatureError
 from config import settings
-from agent.graph import build_graph
-from dependencies import verify_github_signature
 import structlog
+
+logger = structlog.get_logger(__name__)
 router = APIRouter(prefix="/discord", tags=["discord"])
 
-async def resume_agent_in_background(pool, thread_id: str, action: str):
+async def resume_agent_in_background(graph_app, thread_id: str, action: str):
+    """
+    Resumes a paused LangGraph run after a human has clicked Approve or Reject on Discord.
+
+    Why graph_app instead of pool?
+    The compiled graph object is stateless — it's just an execution plan (nodes + edges).
+    All actual per-request state is stored in the Postgres checkpoint, keyed by thread_id.
+    We compile the graph once at startup (see main.py lifespan) and reuse it here safely,
+    just like a database connection pool is compiled once and reused across requests.
+
+    How it works:
+    1. aupdate_state injects the human's decision ('approve'/'reject') into the
+       checkpoint stored under this thread_id, as if draft_action had just written it.
+    2. ainvoke(None) resumes execution from that checkpoint — the graph picks up exactly
+       where the interrupt_before=['execute_action'] paused it.
+    """
     try:
-        graph_app = await build_graph(pool)
+        # Inject the human's decision into the existing checkpoint for this thread.
+        # as_node='draft_action' tells LangGraph to treat this state update as if it
+        # came from draft_action, so the graph resumes from execute_action next.
         await graph_app.aupdate_state(
-            {"configurable": {"thread_id": thread_id}}, 
-            {"approval_status": action}, 
+            {"configurable": {"thread_id": thread_id}},
+            {"approval_status": action},
             as_node="draft_action"
         )
+        # Resume the graph from the checkpoint. Passing None as input means
+        # 'don't add new input — just continue from where we left off'.
         await graph_app.ainvoke(None, config={"configurable": {"thread_id": thread_id}})
     except Exception as e:
-        structlog.get_logger(__name__).error("discord.background_resume_failed", error=str(e), exc_info=True)
+        logger.error("discord.background_resume_failed", error=str(e), exc_info=True)
 
 def verify_signature(request_body: bytes, signature: str, timestamp: str) -> bool:
     """
@@ -63,13 +82,12 @@ async def interactions_webhook(request: Request, background_tasks: BackgroundTas
         
     if body.get("type") == 3:
         custom_id = body.get("data", {}).get("custom_id")
-        print(f"Button clicked! Custom ID: {custom_id}")
-        
         action, thread_id = custom_id.split('_', 1)
+        logger.info("discord.button_clicked", action=action, thread_id=thread_id)
         
         background_tasks.add_task(
             resume_agent_in_background,
-            request.app.state.pool,
+            request.app.state.graph,
             thread_id,
             action
         )

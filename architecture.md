@@ -29,10 +29,12 @@ This document logs the significant architectural decisions and technical tradeof
   - **Thread ID as correlation key:** Each GitHub event creates a unique `thread_id` (passed as the `configurable` key). The interactive Discord buttons (Approve / Reject) encode this ID in their `custom_id`, so the approval is trivially matched back to the correct graph run without a lookup table. The additional "Open Issue" link button provides immediate context to the reviewer.
 
 ## Semantic Search with pgvector
-* **Decision:** Stored issue embeddings (768-dimensional, `text-embedding-004`) in a `pgvector` column in the same Postgres database, using cosine similarity for retrieval.
+* **Decision:** Stored issue embeddings (768-dimensional, `text-embedding-004`) in a `pgvector` column in the same Postgres database, using cosine similarity for retrieval. Issues are stored immediately on ingestion and scoped per repository.
 * **Tradeoff / Rationale:**
   - A dedicated vector DB (e.g., Pinecone, Weaviate) would add another external dependency and cost. Since we already depend on Postgres for checkpointing and audit logs, co-locating the vector store keeps the infrastructure footprint minimal.
   - **Why cosine distance over L2?** Issue summaries vary in length. Cosine similarity normalizes for magnitude, making it more robust when comparing a one-line issue title against a detailed multi-paragraph description.
+  - **Embedding on ingest:** `store_issue_embedding` is called inside `ingest_node` so every processed issue immediately enters the semantic memory. Without this, the vector DB would only ever contain manually-seeded data and would never learn from new issues.
+  - **Repo-scoped search:** The `embedded_issues` table stores a `repo` column (e.g., `org/repo-name`) with a composite unique constraint on `(repo, issue_number)`. `search_similar_issues` filters by repo by default, preventing cross-repo noise where unrelated projects happen to use similar issue language. The `repo` parameter can be set to `None` to opt into cross-repo search when desired.
   - Graceful degradation: the vector store functions catch all exceptions and return a mock result if the DB is offline, preventing the research node from blocking the entire pipeline.
 
 ## Dual-Webhook Security Model
@@ -54,7 +56,7 @@ This document logs the significant architectural decisions and technical tradeof
 * **Decision:** Containerised the app with a single `Dockerfile` and a `docker-compose.yml` orchestrating two services: `agent` (FastAPI) and `db` (Postgres + pgvector).
 * **Tradeoff / Rationale:**
   - **Non-root user in Dockerfile:** The app runs as `appuser` instead of `root`. If an attacker exploits the application, they get a restricted user inside the container rather than root access to the host OS — a standard container hardening practice.
-  - **Layer caching strategy:** `pyproject.toml` is copied and dependencies installed *before* the application code is copied. Since code changes far more frequently than dependencies, Docker reuses the cached `pip install` layer on subsequent builds — cutting rebuild times from minutes to seconds.
+  - **Deterministic Deployments with `uv`:** We use `uv` and a `uv.lock` file to guarantee deterministic deployments. The `Dockerfile` pulls `uv`, copies the lockfile, and uses `uv sync --frozen` *before* the application code is copied. Since code changes far more frequently than dependencies, Docker reuses this cached installation layer on subsequent builds—cutting rebuild times from minutes to seconds while preventing production crashes caused by unpinned sub-dependencies.
   - **`depends_on` in Compose:** Ensures the `db` container is started before the `agent` container boots, preventing connection errors during a cold `docker compose up`.
   - **`env_file` over hardcoded vars:** The `agent` service reads its configuration from `.env` via `env_file:`, keeping secrets out of `docker-compose.yml` and Git history entirely.
   - **Single pgvector DB image:** Rather than running a dedicated vector database (e.g., Pinecone, Weaviate) alongside Postgres, `ankane/pgvector` bundles the extension directly into the Postgres image. One database serves checkpoints, audit logs, and vector search — zero extra infrastructure.
@@ -78,3 +80,31 @@ This document logs the significant architectural decisions and technical tradeof
   - Webhook-driven agents are bursty by nature. Running a 1GB Python container 24/7 wastes resources.
   - **Cold Start vs Cost:** By scaling to zero, we pay near-$0 during idle hours. When a webhook arrives, Fly.io wakes the container in ~2-3 seconds. Because GitHub webhooks have a 10-second timeout window, a 2-second cold start is a perfectly acceptable tradeoff for massive cost savings.
   - **Background Task Safety:** We configured the environment to ensure that the machine stays awake long enough for LangGraph's long-running asynchronous background tasks to finish execution before the machine shuts down.
+
+## Graph Singleton Pattern
+* **Decision:** The compiled LangGraph app (`StateGraph.compile(...)`) is built once at application startup inside FastAPI's `lifespan` context and stored on `app.state.graph`, shared across all requests.
+* **Tradeoff / Rationale:**
+  - Compiling a `StateGraph` is expensive: it validates all edges, sets up the `AsyncPostgresSaver` checkpointer, and resolves all node references. Rebuilding it on every Discord button click (the original approach) wasted ~200–500ms per interaction.
+  - The compiled graph object is **completely stateless** — it is just an execution plan. All per-request state is isolated in the Postgres checkpoint, keyed by `thread_id`. Two concurrent webhook runs using the same graph object never interfere with each other, exactly like two concurrent HTTP requests sharing the same FastAPI router object.
+  - This mirrors the same pattern already used for `pool` (the `AsyncConnectionPool`): create once, reuse everywhere.
+
+## Actionable vs. Informational Action Routing
+* **Decision:** `draft_action_node` branches into two Discord notification strategies before the LangGraph interrupt, based on whether the proposed action requires GitHub mutation.
+* **Tradeoff / Rationale:**
+  - Previously, Approve/Reject buttons were shown unconditionally. For `wait_for_human`, the human had no real choice — clicking Approve didn't do anything meaningful but the card still said "Action Executed", a false signal.
+  - Now: **actionable** proposals (`close`, and any future mutating actions in `ACTIONABLE_ACTIONS`) get the Approve/Reject buttons. **Informational** proposals (`wait_for_human`) get an orange notification-only embed with the full rationale — no buttons. The graph routes informational proposals directly to `END`, skipping `execute_action` entirely.
+  - Adding a new actionable action in the future requires only two changes: add it to the `ACTIONABLE_ACTIONS` set in `nodes.py` and implement its handler in `execute_action_node`.
+
+## Confidence-Based Autonomous Execution
+* **Decision:** If `draft_action_node` produces a confidence score ≥ `AUTO_EXECUTE_THRESHOLD` (currently 0.95) for an actionable proposal, the graph bypasses the human-approval interrupt and executes directly via `auto_execute_action_node`.
+* **Tradeoff / Rationale:**
+  - The human-in-the-loop interrupt is valuable for uncertain decisions but adds latency and friction for obvious cases (e.g., clear spam issues the agent is 98% confident should be closed).
+  - A separate `auto_execute_action_node` (not in `interrupt_before`) was added rather than modifying the existing `execute_action_node`. This keeps the two execution paths cleanly separated: human-approved actions log `executor='human'`; auto-executed actions log `executor='agent'`. The audit trail makes the autonomy dial visible and auditable.
+  - `AUTO_EXECUTE_THRESHOLD` is a module-level constant — easy to tune or make configurable via environment variable in the future.
+  - Discord is still notified as a FYI on auto-execution (orange embed, no buttons), ensuring humans always have visibility into what the agent did autonomously.
+
+## Webhook Replay Endpoint
+* **Decision:** Added `POST /replay/{delivery_id}` which fetches a stored `GithubEvent` by its `X-GitHub-Delivery` header value and re-runs the full agent pipeline on the stored payload.
+* **Tradeoff / Rationale:**
+  - This endpoint justifies the design decision to store raw webhook payloads in `github_events` as an immutable event log. Without it, that table looks like it's just for audit purposes. With it, it demonstrates operational resilience: any previously-processed (or failed) event can be reprocessed without needing GitHub to re-deliver it.
+  - A `_replay` suffix is appended to the `thread_id` so the replay run writes to a new Postgres checkpoint rather than colliding with the original run's state.

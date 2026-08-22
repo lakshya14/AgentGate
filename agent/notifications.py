@@ -104,3 +104,53 @@ async def update_approval_message(
         )
         response.raise_for_status()
         return response.json()["id"]
+
+
+async def send_notification_message(
+    issue_summary: str,
+    severity: str,
+    proposed_action: str,
+    action_rationale: str,
+    issue_url: str,
+) -> str:
+    """
+    Sends an informational Discord embed with no interactive buttons.
+    Used when the agent has nothing actionable to approve — e.g., 'wait_for_human'.
+    The human receives the agent's full analysis and can act on GitHub directly.
+    """
+    payload = {
+        "embeds": [{
+            "title": "🔍 AgentGate Triage — Human Review Required",
+            "description": issue_summary,
+            "color": 16753920,  # Orange — informational, not an error
+            "fields": [
+                {"name": "Severity", "value": severity, "inline": True},
+                {"name": "Agent Decision", "value": proposed_action, "inline": True},
+                {"name": "Rationale", "value": action_rationale, "inline": False},
+            ]
+        }],
+        "components": [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 2,
+                        "label": "Open Issue",
+                        "style": 5,  # Link button
+                        "url": issue_url
+                    }
+                ]
+            }
+        ]
+    }
+
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            url=f"https://discord.com/api/v10/channels/{settings.discord_channel_id}/messages",
+            headers={
+                "Authorization": f"Bot {settings.discord_bot_token}",
+            },
+            json=payload
+        )
+        response.raise_for_status()
+        return response.json()["id"]

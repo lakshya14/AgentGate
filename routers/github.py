@@ -4,7 +4,6 @@ from sqlalchemy.exc import IntegrityError
 from database import get_db
 from models import GithubEvent
 from dependencies import verify_github_signature
-from agent.graph import build_graph
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -15,10 +14,20 @@ router = APIRouter(
     dependencies=[Depends(verify_github_signature)]
 )
 
-async def run_agent_in_background(pool, initial_state: dict, thread_id: str):
+async def run_agent_in_background(graph_app, initial_state: dict, thread_id: str):
+    """
+    Kicks off a fresh LangGraph run for a new GitHub event.
+
+    graph_app is the compiled graph singleton from app.state.graph — the same
+    object is reused for every incoming webhook. Each run is isolated by its
+    thread_id (the X-GitHub-Delivery header), which LangGraph uses as the key
+    to write and read its Postgres checkpoint. Two concurrent runs never share state.
+
+    The graph will pause automatically at interrupt_before=['execute_action'],
+    awaiting a Discord Approve/Reject before it proceeds.
+    """
     try:
-        app = await build_graph(pool)
-        await app.ainvoke(initial_state, config={"configurable": {"thread_id": thread_id}})
+        await graph_app.ainvoke(initial_state, config={"configurable": {"thread_id": thread_id}})
     except Exception as e:
         logger.error("agent.background_run_failed", error=str(e), exc_info=True)
 
@@ -56,9 +65,9 @@ async def receive_github_webhook(
                 }
                 background_tasks.add_task(
                     run_agent_in_background,
-                    request.app.state.pool,
+                    request.app.state.graph,
                     initial_state,
-                    x_github_delivery # thread_id
+                    x_github_delivery  # thread_id
                 )
                 logger.info("agent.background_task_queued", action=action)
 

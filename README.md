@@ -7,7 +7,7 @@ AgentGate listens for incoming GitHub webhook events, runs each new issue throug
 ### 📸 How it works
 <div align="center">
   <img src="./agentGateDiscord.png" alt="AgentGate Discord Interaction" width="45%" />
-  <img src="./agentgateFinal.png" alt="AgentGate Final Action" width="45%" />
+  <img src="./agentgateFinal.png" alt="AgentGate Final Action" width="35%"  />
 </div>
 
 ---
@@ -31,14 +31,16 @@ AgentGate listens for incoming GitHub webhook events, runs each new issue throug
 
 When a new issue is opened on a GitHub repository, AgentGate:
 
-1. **Receives** the webhook event and persists the raw payload to Postgres.
-2. **Ingests** and normalizes the issue data into a structured state.
+1. **Receives** the webhook event and persists the raw payload to Postgres (immutable event log).
+2. **Ingests** the issue data, extracts a structured summary, and **stores its embedding** in pgvector so future issues benefit from it.
 3. **Classifies** severity and suggests labels using a Gemini LLM.
-4. **Researches** similar past issues via a pgvector cosine-similarity search.
-5. **Drafts** a proposed action (`close`, `wait_for_human`) with a confidence score.
-6. **Pauses** and sends an interactive Discord message with **Approve / Reject / Open Issue** buttons.
-7. **Resumes** the graph after a human clicks a button and either executes the action or cancels it.
-8. **Logs** every action taken to an audit table.
+4. **Researches** similar past issues via pgvector cosine-similarity search, scoped to the same repository.
+5. **Drafts** a proposed action (`close`, `wait_for_human`) with a confidence score, then branches:
+   - **High confidence (≥ 95%)** → executes immediately, notifies Discord as FYI (no buttons).
+   - **Lower confidence + actionable** → pauses, sends Discord **Approve / Reject / Open Issue** buttons.
+   - **Informational** (`wait_for_human`) → sends a notification-only Discord embed and ends.
+6. **Resumes** after human approval and executes the action on GitHub (or cancels on rejection).
+7. **Logs** every action to an audit table, tracking whether the executor was `human` or `agent`.
 
 ---
 
@@ -48,28 +50,32 @@ When a new issue is opened on a GitHub repository, AgentGate:
 GitHub Webhook
       │
       ▼
-┌─────────────────────────────────────────────────────────┐
-│  FastAPI  (main.py)                                     │
-│  ┌──────────────────┐   ┌──────────────────────────┐   │
-│  │ /webhook/github  │   │ /discord/interactions    │   │
-│  │  (routers/)      │   │  (routers/)              │   │
-│  └────────┬─────────┘   └────────────┬─────────────┘   │
-│           │  persists                │  resumes graph   │
-│           ▼  raw event               ▼                  │
-│  ┌─────────────────┐   ┌─────────────────────────────┐ │
-│  │  Postgres DB    │   │  LangGraph Agent (agent/)   │ │
-│  │  github_events  │   │  ┌─────────────────────┐   │ │
-│  │  audit_logs     │   │  │ ingest → classify   │   │ │
-│  │  embedded_issues│   │  │   → research        │   │ │
-│  │  (checkpoints)  │   │  │   → draft_action ──►│───┼─┼──► Discord
-│  └─────────────────┘   │  │   [INTERRUPT]       │   │ │
-│                         │  │   → execute_action  │   │ │
-│                         │  └─────────────────────┘   │ │
-│                         └─────────────────────────────┘ │
-└─────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│  FastAPI  (main.py)  — graph + pool compiled once at startup    │
+│  ┌──────────────────┐   ┌──────────────────────────────────┐   │
+│  │ /webhook/github  │   │ /discord/interactions            │   │
+│  │ /replay/:id      │   │  resumes paused graph runs       │   │
+│  └────────┬─────────┘   └────────────────┬─────────────────┘   │
+│           │  persists raw event           │ injects approval     │
+│           ▼                              ▼                      │
+│  ┌─────────────────┐   ┌──────────────────────────────────────┐ │
+│  │  Postgres DB    │   │  LangGraph Agent (agent/)            │ │
+│  │  github_events  │   │  ingest → classify → research        │ │
+│  │  audit_logs     │   │      → draft_action                  │ │
+│  │  embedded_issues│   │           │                          │ │
+│  │  (checkpoints)  │   │    ┌──────┴──────────────────┐       │ │
+│  └─────────────────┘   │    │ confidence ≥ 95%?        │       │ │
+│                         │    ├── Yes → auto_execute ───┼──► GitHub
+│                         │    ├── No  → [INTERRUPT]     │       │ │
+│                         │    │    human clicks button   │       │ │
+│                         │    │    → execute_action ─────┼──► GitHub
+│                         │    └── wait_for_human → END ──┼──► Discord (FYI)
+│                         │                               │       │ │
+│                         └───────────────────────────────┘       │ │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
-State is persisted in Postgres via `AsyncPostgresSaver` (LangGraph checkpointer), enabling the graph to survive server restarts between the interrupt and the human's approval.
+State is persisted in Postgres via `AsyncPostgresSaver` (LangGraph checkpointer), enabling the graph to survive server restarts between the interrupt and the human's approval. The compiled graph object is a **singleton** — created once at startup and shared safely across all concurrent webhook requests, with each request isolated by its `thread_id`.
 
 > See [architecture.md](./architecture.md) for deeper architectural decisions, data-flow details, and tradeoffs.
 
@@ -115,11 +121,11 @@ AgentGate/
 │
 ├── agent/
 │   ├── state.py             # AgentState TypedDict (full state schema)
-│   ├── graph.py             # build_graph() — StateGraph wiring + AsyncPostgresSaver
-│   ├── nodes.py             # ingest, classify, research, draft_action, execute_action
-│   ├── tools.py             # GitHub REST API helpers (get_issue, post_comment, add_labels, etc.)
-│   ├── notifications.py     # Discord messaging (send_approval_message, update_approval_message)
-│   └── vector_store.py      # pgvector store: embed, store, and search similar issues
+│   ├── graph.py             # build_graph() — StateGraph wiring, conditional routing, AsyncPostgresSaver
+│   ├── nodes.py             # ingest, classify, research, draft_action, execute_action, auto_execute_action
+│   ├── tools.py             # GitHub REST API helpers (get_issue, post_comment, add_labels, close_issue)
+│   ├── notifications.py     # Discord: send_approval_message, send_notification_message, update_approval_message
+│   └── vector_store.py      # pgvector: embed, store (per repo), and search similar issues (repo-scoped)
 │
 ├── smoke_test.py            # Basic integration smoke test
 ├── test_checkpoint.py       # Checkpoint persistence verification
@@ -133,14 +139,15 @@ AgentGate/
 
 ## Agent Pipeline
 
-The LangGraph `StateGraph` executes the following linear pipeline, with a **mandatory interrupt** before `execute_action`:
+The LangGraph `StateGraph` executes the following pipeline. After `draft_action`, the graph branches based on action type and confidence:
 
 ```
 START
   │
   ▼
 ingest_node
-  Extracts issue_number, issue_title, and issue_body from the raw webhook payload.
+  Extracts issue_number, title, body from the raw webhook payload.
+  Stores the issue embedding in pgvector (repo-scoped) so future issues benefit from it.
   │
   ▼
 classify_node
@@ -150,25 +157,35 @@ classify_node
   │
   ▼
 research_node
-  Embeds the issue summary and queries pgvector for the top-3 most similar past issues.
+  Embeds the issue summary and queries pgvector for the top-3 most similar past issues
+  within the same repository.
   │
   ▼
 draft_action_node
-  Calls Gemini again with classification + research context to produce:
+  Calls Gemini with classification + research context to produce:
     - proposed_action  (close / wait_for_human)
     - action_rationale
-    - confidence score
-  Sends an interactive Discord message with Approve / Reject / Open Issue buttons.
-  ─── GRAPH PAUSES HERE (interrupt_before=["execute_action"]) ───
+    - confidence score  (0.0 – 1.0)
+  Then branches:
   │
-  ▼  (human clicks button → Discord router resumes graph)
-execute_action_node
-  Reads approval_status from state:
-    - "approve" → executes the proposed GitHub action + logs to audit_logs
-    - "reject"  → cancels action + logs to audit_logs
+  ├── confidence ≥ 95% AND actionable (e.g. close)
+  │     Sends FYI Discord notification (no buttons)
+  │     └─► auto_execute_action_node  (no interrupt — runs immediately)
+  │               Executes GitHub action, logs executor='agent'
+  │               └─► END
   │
-  ▼
-END
+  ├── confidence < 95% AND actionable
+  │     Sends Discord Approve/Reject/Open Issue buttons
+  │     ─── GRAPH PAUSES (interrupt_before=["execute_action"]) ───
+  │     Human clicks button → Discord router resumes graph
+  │     └─► execute_action_node
+  │               "approve" → executes GitHub action, logs executor='human'
+  │               "reject"  → cancels, logs REJECTED
+  │               └─► END
+  │
+  └── informational (wait_for_human)
+        Sends notification-only Discord embed (no buttons, orange colour)
+        └─► END  (no GitHub mutation)
 ```
 
 ---
@@ -177,7 +194,9 @@ END
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Health check |
+| `GET` | `/health` | Health check — tests DB connectivity |
+| `GET` | `/metrics` | Event counts, action totals, and executor breakdown (human vs agent) |
+| `POST` | `/replay/{delivery_id}` | Re-runs the agent on a stored webhook payload (useful for debugging) |
 | `POST` | `/webhook/github` | Receives GitHub webhook events (HMAC-SHA256 verified) |
 | `POST` | `/discord/interactions` | Handles Discord button interactions (Ed25519 verified) |
 
@@ -247,11 +266,11 @@ AgentGate is deployed in production on **Fly.io** using a **Scale-to-Zero** arch
 ## Running Locally (without Docker)
 
 ```bash
-# Install in editable mode with all dependencies
-pip install -e .
+# Install dependencies and project into an isolated virtual environment
+uv sync
 
 # Start the server
-uvicorn main:app --reload --port 8000
+uv run uvicorn main:app --reload --port 8000
 ```
 
 ---

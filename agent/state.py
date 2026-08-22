@@ -24,7 +24,6 @@ class AgentState(TypedDict):
     action_rationale: Optional[str]             # The LLM's reasoning for proposing this action
     
     # --- Human-in-the-Loop (HITL) State ---
-    approval_thread_id: Optional[str]           # Link back to the parent thread or issue
     discord_message_id: str                     # The Discord Message ID used to dynamically update the UI (remove buttons)
     approval_status: Optional[str]              # "approved" or "rejected" from the human in Discord
     rejection_reason: Optional[str]             # Optional text input if the human explains why they rejected it
