@@ -44,7 +44,13 @@ async def lifespan(app: FastAPI):
       Each request's actual state is isolated in Postgres via thread_id.
     """
     conninfo = settings.database_url.replace("postgresql+psycopg://", "postgresql://")
-    pool = AsyncConnectionPool(conninfo=conninfo, open=False, kwargs={"autocommit": True})
+    pool = AsyncConnectionPool(
+        conninfo=conninfo, 
+        open=False, 
+        kwargs={"autocommit": True},
+        max_lifetime=300,  # 5 minutes: recycles connections before Neon kills them
+        max_idle=60        # 1 minute: aggressively closes idle connections
+    )
     await pool.open()
     checkpointer = AsyncPostgresSaver(pool)
     # Ensure the LangGraph checkpoint tables exist in Postgres.
