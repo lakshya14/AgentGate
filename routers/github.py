@@ -4,6 +4,7 @@ from sqlalchemy.exc import IntegrityError
 from database import get_db
 from models import GithubEvent
 from dependencies import verify_github_signature
+from limiter import limiter
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -32,6 +33,7 @@ async def run_agent_in_background(graph_app, initial_state: dict, thread_id: str
         logger.error("agent.background_run_failed", error=str(e), exc_info=True)
 
 @router.post("")
+@limiter.limit("10/minute")
 async def receive_github_webhook(
     request: Request,
     background_tasks: BackgroundTasks,

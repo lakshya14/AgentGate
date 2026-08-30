@@ -1,7 +1,8 @@
 from dotenv import load_dotenv
 load_dotenv()
 
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends, Request
+import hmac
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Depends, Request, Header
 from sqlalchemy.orm import Session
 from routers import github, discord
 from database import SessionLocal, get_db
@@ -13,6 +14,9 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from agent.graph import build_graph
 from config import settings
 import structlog
+from limiter import limiter
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 
 # Configure structlog globally
 structlog.configure(
@@ -61,6 +65,9 @@ app = FastAPI(
     description="Event-driven autonomous GitHub triage agent",
     lifespan=lifespan
 )
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 app.include_router(github.router)
 app.include_router(discord.router)
@@ -125,7 +132,8 @@ async def replay_event(
     delivery_id: str,
     request: Request,
     background_tasks: BackgroundTasks,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    x_replay_token: str = Header(None),
 ):
     """
     Re-runs the agent on a previously stored GitHub webhook payload.
@@ -137,7 +145,22 @@ async def replay_event(
 
     A unique thread_id suffix (_replay) is used so the replay run doesn't collide
     with the original run's Postgres checkpoint.
+
+    Authentication:
+    - Requires a matching X-Replay-Token header value.
+    - Set REPLAY_SECRET in .env. If empty, the endpoint is disabled entirely.
+    - This prevents anyone who sees a delivery_id (e.g. in Discord or logs)
+      from triggering agent runs and burning free-tier Gemini API quota.
     """
+    # Disable the endpoint entirely if no secret is configured.
+    # An empty secret would mean any caller (including the empty-header case) could match.
+    if not settings.replay_secret:
+        raise HTTPException(status_code=403, detail="Replay endpoint is disabled (REPLAY_SECRET not configured)")
+
+    # Use hmac.compare_digest to prevent timing-based attacks on the token comparison.
+    if not x_replay_token or not hmac.compare_digest(x_replay_token, settings.replay_secret):
+        raise HTTPException(status_code=403, detail="Invalid or missing X-Replay-Token header")
+
     event = db.query(GithubEvent).filter(GithubEvent.delivery_id == delivery_id).first()
     if not event:
         raise HTTPException(status_code=404, detail=f"No event found for delivery_id '{delivery_id}'")

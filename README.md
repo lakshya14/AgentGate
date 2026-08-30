@@ -95,6 +95,8 @@ State is persisted in Postgres via `AsyncPostgresSaver` (LangGraph checkpointer)
 | State Persistence | LangGraph `AsyncPostgresSaver` |
 | Discord Integration | Discord Bot API v10 (Ed25519 sig verification) |
 | GitHub Integration | GitHub REST API + HMAC-SHA256 webhook verification |
+| API Rate Limiting | `slowapi` (IP-based, per-endpoint limits) |
+| LLM Resiliency | `tenacity` (Retry + Jitter) + `pybreaker` (Circuit Breaker) |
 | Config | pydantic-settings |
 | Logging | structlog |
 | HTTP Client | httpx (async) |
@@ -113,16 +115,18 @@ AgentGate/
 ├── models.py                # ORM models: GithubEvent, AuditLog
 ├── schemas.py               # Pydantic request/response schemas
 ├── dependencies.py          # FastAPI dependency: verify_github_signature (HMAC-SHA256)
+├── limiter.py               # slowapi Limiter singleton — IP-based rate limiting
 │
 ├── routers/
 │   ├── __init__.py
-│   ├── github.py            # POST /webhook/github — receives & persists events
-│   └── discord.py           # POST /discord/interactions — handles button clicks, resumes graph
+│   ├── github.py            # POST /webhook/github — receives & persists events (10 req/min)
+│   └── discord.py           # POST /discord/interactions — handles button clicks, resumes graph (20 req/min)
 │
 ├── agent/
 │   ├── state.py             # AgentState TypedDict (full state schema)
 │   ├── graph.py             # build_graph() — StateGraph wiring, conditional routing, AsyncPostgresSaver
 │   ├── nodes.py             # ingest, classify, research, draft_action, execute_action, auto_execute_action
+│   ├── resiliency.py        # tenacity Retry+Jitter + pybreaker Circuit Breaker for LLM calls
 │   ├── tools.py             # GitHub REST API helpers (get_issue, post_comment, add_labels, close_issue)
 │   ├── notifications.py     # Discord: send_approval_message, send_notification_message, update_approval_message
 │   └── vector_store.py      # pgvector: embed, store (per repo), and search similar issues (repo-scoped)

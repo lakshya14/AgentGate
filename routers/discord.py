@@ -3,6 +3,7 @@ from fastapi import APIRouter, Request, HTTPException, status, BackgroundTasks
 from nacl.signing import VerifyKey
 from nacl.exceptions import BadSignatureError
 from config import settings
+from limiter import limiter
 import structlog
 
 logger = structlog.get_logger(__name__)
@@ -54,45 +55,62 @@ def verify_signature(request_body: bytes, signature: str, timestamp: str) -> boo
         return False
 
 @router.post("/interactions")
+@limiter.limit("20/minute")
 async def interactions_webhook(request: Request, background_tasks: BackgroundTasks):
-    structlog.contextvars.bind_contextvars(thread_id="test")
     # 1. Get required headers from Discord
     signature = request.headers.get("X-Signature-Ed25519")
     timestamp = request.headers.get("X-Signature-Timestamp")
-    
+
     if not signature or not timestamp:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing signature headers")
-        
+
     # 2. Get raw request body
     raw_body = await request.body()
-    
+
     # 3. Verify signature
     if not verify_signature(raw_body, signature, timestamp):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid request signature")
-        
+
     # 4. Parse the JSON body
     try:
         body = json.loads(raw_body.decode("utf-8"))
     except json.JSONDecodeError:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON")
-        
+
     # Discord requires acknowledging PING (type 1) with PONG (type 1)
     if body.get("type") == 1:
         return {"type": 1}
-        
+
     if body.get("type") == 3:
         custom_id = body.get("data", {}).get("custom_id")
-        action, thread_id = custom_id.split('_', 1)
-        logger.info("discord.button_clicked", action=action, thread_id=thread_id)
-        
+
+        # Guard: link-style buttons (e.g. "Open Issue") have no custom_id.
+        # If custom_id is missing or doesn't contain '_', acknowledge silently
+        # rather than crashing with AttributeError/ValueError which would return
+        # a 500 and cause Discord to retry indefinitely.
+        if not custom_id or "_" not in custom_id:
+            logger.warning("discord.unknown_component", custom_id=custom_id)
+            return {"type": 6}  # DEFERRED_UPDATE_MESSAGE — silent acknowledgement
+
+        # partition() is safer than split() here: it always returns exactly 3 parts
+        # even if the separator appears more than once in the thread_id itself.
+        action, _, thread_id = custom_id.partition("_")
+
+        # Now we have the real thread_id — bind it so every subsequent log line
+        # in this request is tagged with the correct correlation key.
+        structlog.contextvars.bind_contextvars(thread_id=thread_id)
+        logger.info("discord.button_clicked", action=action)
+
         background_tasks.add_task(
             resume_agent_in_background,
             request.app.state.graph,
             thread_id,
             action
         )
-        
-        # Type 6: DEFERRED_UPDATE_MESSAGE (acknowledge the click immediately)
+
+        # Type 6: DEFERRED_UPDATE_MESSAGE — acknowledges the click immediately
+        # so Discord doesn't show "Interaction failed" while the agent works
+        # in the background.
         return {"type": 6}
-    
+
     return {"status": "ok"}

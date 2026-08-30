@@ -108,3 +108,22 @@ This document logs the significant architectural decisions and technical tradeof
 * **Tradeoff / Rationale:**
   - This endpoint justifies the design decision to store raw webhook payloads in `github_events` as an immutable event log. Without it, that table looks like it's just for audit purposes. With it, it demonstrates operational resilience: any previously-processed (or failed) event can be reprocessed without needing GitHub to re-deliver it.
   - A `_replay` suffix is appended to the `thread_id` so the replay run writes to a new Postgres checkpoint rather than colliding with the original run's state.
+
+## API Rate Limiting
+* **Decision:** Applied `slowapi` middleware with per-endpoint IP-based rate limits: `10 req/min` on `POST /webhook/github` and `20 req/min` on `POST /discord/interactions`.
+* **Tradeoff / Rationale:**
+  - Each incoming GitHub webhook triggers a full LangGraph pipeline run, including multiple LLM API calls. Without rate limiting, a single spam wave or accidental webhook loop could rapidly drain the Gemini API budget or trigger provider-side rate limits.
+  - **IP-based vs. repo-based:** IP-based limiting (`get_remote_address`) is the simplest correct V1. Repo-based limiting would require parsing the JSON body inside the limiter, adding async complexity. Since GitHub delivers webhooks from a fixed IP range, IP-based limiting effectively acts as a global traffic gate.
+  - **`app.state.limiter` vs. import:** `slowapi` requires the `Limiter` instance to be registered on `app.state` at runtime so its request-handling machinery can locate the shared bucket state. The module-level import in each router is required separately at load time so that the `@limiter.limit()` decorators can be resolved before the server starts. Both references point to the same Python object, guaranteed by Python's module-level singleton cache (`sys.modules`).
+  - **`_rate_limit_exceeded_handler`:** Registered as a FastAPI exception handler so that rejected requests return a clean `429 Too Many Requests` JSON response rather than an unhandled `500 Internal Server Error`.
+
+## LLM Resiliency — Layered Retry & Circuit Breaker
+* **Decision:** Wrapped all LLM `ainvoke` calls in `agent/nodes.py` with a two-layer resiliency strategy via `safe_llm_invoke` in `agent/resiliency.py`:
+  1. **Circuit Breaker (`pybreaker`):** If the LLM API fails 3 consecutive times, the breaker opens and all subsequent calls fail immediately for 60 seconds without touching the network.
+  2. **Retry + Jitter (`tenacity`):** For transient `429 ResourceExhausted` (rate limit) errors, retries up to 3 times with `wait_random_exponential(max=10s)` jitter.
+* **Tradeoff / Rationale:**
+  - **Why two layers instead of one?** LangGraph's native `RetryPolicy` already handles macro-level node failures (slow, stateful retries with checkpointing). `tenacity` handles micro-level fast-retries for transient 429s before LangGraph even sees the error. The circuit breaker is a third, orthogonal concern — it prevents a sustained outage from causing every incoming webhook to queue up and hang for the full retry duration before failing.
+  - **Decorator order matters:** `@llm_circuit_breaker` (outer) wraps `@retry_with_jitter` (inner). Python applies decorators bottom-up, so the execution flow is: *check if circuit is open → if closed, try with retries → record outcome in the breaker*. The reversed order (retry outer, breaker inner) would waste retry attempts against an already-open breaker.
+  - **`retry_if_exception_type(ResourceExhausted)` over blanket retry:** Only 429 Rate Limits warrant a retry. A `400 Bad Request` (malformed prompt) or `403 Forbidden` (invalid API key) should fail immediately — retrying them is futile and wastes time and money.
+  - **`reraise=True`:** After tenacity exhausts its attempts, the original exception is re-raised. This allows LangGraph's `RetryPolicy` to catch it at the node level, checkpoint the failure, and apply its own backoff — ensuring the two retry layers are complementary rather than competing.
+

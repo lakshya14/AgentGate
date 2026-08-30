@@ -1,3 +1,4 @@
+import asyncio
 import structlog
 from pathlib import Path
 from pydantic import BaseModel, Field
@@ -11,9 +12,24 @@ from agent.notifications import send_approval_message, send_notification_message
 from agent.tools import add_labels, post_comment, close_issue
 from database import SessionLocal
 from models import AuditLog
+from agent.resiliency import llm_circuit_breaker, retry_with_jitter
 
 
 logger = structlog.get_logger(__name__)
+
+@llm_circuit_breaker  # outer — check if circuit is open first, fail fast if so
+@retry_with_jitter    # inner — if circuit is closed, attempt with retries + jitter
+async def safe_llm_invoke(structured_llm, prompt):
+    """
+    Wraps LLM invocations with a two-layer resiliency strategy:
+    1. Circuit Breaker (outer): If the LLM has failed 3 consecutive times, the circuit opens
+       and subsequent calls fail immediately for 60s without touching the network.
+    2. Retry + Jitter (inner): For transient 429 rate limits, retries up to 3 times with
+       exponential backoff + random jitter to avoid thundering herd on the LLM API.
+    If all retries exhaust, the exception bubbles up to LangGraph's native node RetryPolicy.
+    """
+    return await structured_llm.ainvoke(prompt)
+
 
 def load_prompt(name: str, version: str = "v1") -> str:
     prompts_dir = Path(__file__).parent / "prompts"
@@ -66,11 +82,12 @@ async def ingest_node(state: AgentState) -> dict:
 
     issue_summary = f"Title: {issue_title}\nBody: {issue_body}"
 
-    # Store embedding immediately — non-blocking, failures are logged and swallowed.
-    # Note: store_issue_embedding is synchronous (blocking SQLAlchemy). For production
-    # scale, wrap in asyncio.get_event_loop().run_in_executor(None, ...) to avoid
-    # blocking the event loop. For this project's webhook-driven load it's acceptable.
-    store_issue_embedding(repo=repo, issue_number=issue_number, text_content=issue_summary)
+    # Offload the synchronous SQLAlchemy call to a threadpool worker so the async event
+    # loop is not blocked while we wait for the DB roundtrip (~100–300ms on Neon serverless).
+    # asyncio.to_thread runs the callable in Python's default ThreadPoolExecutor and
+    # awaits its completion without stalling other concurrent requests.
+    # Failures are logged and swallowed — the vector store is non-critical to triage.
+    await asyncio.to_thread(store_issue_embedding, repo=repo, issue_number=issue_number, text_content=issue_summary)
 
     logger.info("node.ingest", step="complete", issue_number=issue_number, repo=repo)
 
@@ -91,8 +108,8 @@ async def classify_node(state: AgentState) -> dict:
     prompt_template = load_prompt("classify", version="v1")
     prompt = prompt_template.format(issue_summary=state['issue_summary'])
     
-    # Use ainvoke for async execution
-    response = await structured_llm.ainvoke(prompt)
+    # Use ainvoke for async execution (wrapped with resiliency decorators)
+    response = await safe_llm_invoke(structured_llm, prompt)
     
     logger.info("node.classify", step="complete", severity=response.severity)
     
@@ -111,7 +128,9 @@ async def research_node(state: AgentState) -> dict:
 
     issue_summary = state["issue_summary"]
     repo = state.get("raw_payload", {}).get("repository", {}).get("full_name") or settings.github_repo
-    related_issues = search_similar_issues(query_text=issue_summary, repo=repo)
+    # search_similar_issues uses synchronous SQLAlchemy — offload to threadpool to avoid
+    # blocking the event loop while the embedding call + DB query completes.
+    related_issues = await asyncio.to_thread(search_similar_issues, query_text=issue_summary, repo=repo)
 
     logger.info("node.research", step="complete", found_issues=len(related_issues))
 
@@ -136,7 +155,7 @@ async def draft_action_node(state: AgentState, config: RunnableConfig) -> dict:
         related_issues=state['related_issues']
     )
 
-    response = await structured_llm.ainvoke(prompt)
+    response = await safe_llm_invoke(structured_llm, prompt)
 
     logger.info("node.draft_action", step="complete", action=response.proposed_action)
 
