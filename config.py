@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     discord_channel_id: str
     github_token: str = ""       # GitHub PAT or App Installation Token for REST API calls
     github_repo: str = ""         # Target repository in "owner/repo" format
+    replay_secret: str = ""       # Secret token required in X-Replay-Token header to call /replay. Empty = endpoint disabled.
     
     # LangSmith Tracing
     langsmith_tracing: str = ""
