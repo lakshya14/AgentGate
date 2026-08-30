@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - v2
   # Allows you to trigger the workflow manually from the GitHub Actions tab
   workflow_dispatch:
 
